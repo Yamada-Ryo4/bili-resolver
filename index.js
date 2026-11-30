@@ -6,7 +6,7 @@
  * - 直播：v4.1 稳定版本 (CN/OV 节点检测)
  */
 
-const VERSION = '20261003-010'; // 每次 push 时更新此版本号
+const VERSION = '20261130-002'; // 每次 push 时更新此版本号
 
 const REFERER = 'https://www.bilibili.com/';
 const LIVE_REFERER = 'https://live.bilibili.com/';
@@ -172,7 +172,10 @@ async function fetchBiliResponse(url, options) {
     for (const candidate of orderCandidates(candidates)) {
         let res, text;
         try {
-            res = candidate.via === 'proxy' ? await proxyApiFetch(candidate.url, options, candidate.cfg) : await fetch(candidate.url, options);
+            res = await Promise.race([
+                candidate.via === 'proxy' ? proxyApiFetch(candidate.url, options, candidate.cfg) : fetch(candidate.url, options),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("upstream timeout")), 8000)),
+            ]);
             text = await res.text();
         } catch (e) { markTransport(candidate, candidate.url, false); continue; }
         const current = { res, text };
@@ -337,6 +340,39 @@ async function appSign(params, appkey, appsec) {
 //   而非立即整体放弃——因为别的线路可能没被风控。全部线路皆失败时，若失败原因全是反爬则抛
 //   AntiCrawlError（前端显示中文风控提示），否则抛普通业务错误。
 // - Preservation：成功返回 { url, quality } 的结构不变；web 线路的业务失败回退语义保持。
+// 经百度隧道从 api.biliapi.net:80（不强制 https 的老 API 域名）签发 web playurl。
+// CN 出口会分配 cn-*.bilivideo.com 边缘（实测跨 IP 取流不校验签发 IP），
+// 而 worker 自有出口（EO/blue）拿到的是海外 cosov 节点（现已 567 拒绝）。
+async function playurlViaTunnel(bvid, cid, qn, cookie) {
+    // 传输层失败（无通道/超时/非 200/坏 JSON）按反爬语义抛出，不污染业务错误信息；
+    // 业务码错误（如清晰度不可用）保留原始 message 供上层归类。
+    if (!socketsConnect) throw new AntiCrawlError();
+    const reqText = "GET /x/player/playurl?bvid=" + bvid + "&cid=" + cid + "&qn=" + qn + "&platform=html5&high_quality=1 HTTP/1.1\r\n"
+        + "Host: api.biliapi.net\r\nUser-Agent: " + UA + "\r\nReferer: " + REFERER + "\r\n"
+        + (cookie ? "Cookie: " + cookie + "\r\n" : "")
+        + "Connection: close\r\n\r\n";
+    let out;
+    try {
+        out = await Promise.race([
+            baiduTunnelHttp("api.biliapi.net", 80, reqText, 262144),
+            new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel timeout")), 10000)),
+        ]);
+    } catch (e) {
+        throw new AntiCrawlError();
+    }
+    if (!/ 200 /.test(out.status)) throw new AntiCrawlError();
+    let json;
+    try {
+        json = JSON.parse(new TextDecoder().decode(out.body));
+    } catch (e) {
+        throw new AntiCrawlError();
+    }
+    if (json.code !== 0 || !json.data || !json.data.durl || !json.data.durl[0] || !json.data.durl[0].url) {
+        throw new Error(json.message || "取流失败");
+    }
+    return json;
+}
+
 async function getPlayUrlWithFallback(bvid, cid, targetQn, cookie, mixinKey) {
     const qualities = [targetQn, 80, 64, 32].filter((v, i, a) => a.indexOf(v) === i && v <= targetQn);
 
@@ -378,11 +414,17 @@ async function getPlayUrlWithFallback(bvid, cid, targetQn, cookie, mixinKey) {
         throw new Error(pData.message || ERROR_MAP[pData.code] || '取流失败');
     };
 
+    const tryTunnelLine = async (qn) => {
+        const data = await playurlViaTunnel(bvid, cid, qn, cookie);
+        const durl = data.data.durl[0];
+        return { url: durl.url, quality: data.data.quality };
+    };
+
     for (const qn of qualities) {
-        const lines = [
-            () => tryAppLine(qn, APP_KEYS.ios),
-            () => tryAppLine(qn, APP_KEYS.tv),
-        ];
+        // 百度隧道优先：CN 出口签发的 cn-* 边缘 URL 跨 IP 可播，其余线路返回海外节点已被拒
+        const lines = [() => tryTunnelLine(qn)];
+        lines.push(() => tryAppLine(qn, APP_KEYS.ios));
+        lines.push(() => tryAppLine(qn, APP_KEYS.tv));
         if (navAvailable) lines.push(() => tryWebLine(qn));
 
         for (const line of lines) {
@@ -926,15 +968,25 @@ async function handleProxy(request, url, host) {
         // Accept-Encoding: identity 避免 CF 压缩导致串流卡顿
         newHeaders.set('Accept-Encoding', 'identity');
         let response;
+        let retryable = false;
         for (let attempt = 1; attempt <= 3; attempt += 1) {
             if (attempt > 1) {
                 newHeaders.set('Cache-Control', 'no-cache');
                 newHeaders.set('X-Proxy-Retry', String(attempt));
             }
             response = await fetch(target, { headers: newHeaders, cf: { cacheEverything: false } });
-            if (response.status < 500 && response.status !== 403 && response.status !== 429) break;
+            retryable = response.status >= 500 || response.status === 403 || response.status === 429;
+            if (!retryable || attempt === 3) break;
             try { await response.body?.cancel(); } catch (e) {}
             await new Promise(resolve => setTimeout(resolve, attempt * 150));
+        }
+        if (retryable) {
+            // 上游最终仍不可用：不要再碰已被 cancel 的 body（否则抛 disturbed 掩盖真实状态）
+            try { await response.body?.cancel(); } catch (e) {}
+            return new Response(JSON.stringify({ error: 'UPSTREAM_' + response.status, upstream: response.status }), {
+                status: 502,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' },
+            });
         }
 
         const responseHeaders = new Headers();
@@ -1130,6 +1182,23 @@ async function baiduTunnelHttp(targetHost, targetPort, requestText, maxBytes) {
     for (const entry of rotated) {
         let socket;
         try {
+            // 单入口硬超时：某个边缘 CONNECT 挂住不响应时不能拖死整次解析
+            return await Promise.race([
+                baiduTunnelAttempt(entry, targetHost, targetPort, requestText, maxBytes),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("entry timeout")), 4000)),
+            ]);
+        } catch (e) {
+            lastErr = e;
+            try { if (socket) await socket.close(); } catch (e2) {}
+        }
+    }
+    throw lastErr || new Error("baidu tunnel failed");
+}
+
+async function baiduTunnelAttempt(entry, targetHost, targetPort, requestText, maxBytes) {
+    {
+        let socket;
+        try {
             socket = socketsConnect({ hostname: entry, port: 443 });
             const w = socket.writable.getWriter();
             await w.write(new TextEncoder().encode("CONNECT " + targetHost + ":" + targetPort + " HTTP/1.1\r\nHost: ascdn.baidu.com\r\nX-T5-Auth: " + BAIDU_AUTH + "\r\nUser-Agent: " + BAIDU_UA + "\r\n\r\n"));
@@ -1171,11 +1240,9 @@ async function baiduTunnelHttp(targetHost, targetPort, requestText, maxBytes) {
             if (/transfer-encoding:\s*chunked/i.test(headText)) body = dechunkBytes(body);
             return { entry: entry, status: headText.split("\r\n")[0], body: body };
         } catch (e) {
-            lastErr = e;
-            try { if (socket) await socket.close(); } catch (e2) {}
+            throw e;
         }
     }
-    throw lastErr || new Error("baidu tunnel failed");
 }
 
 const MAX_DANMAKU_SEGMENTS = 40;
@@ -1210,7 +1277,10 @@ async function fetchBiliBinary(url, options) {
     for (const candidate of orderCandidates(candidates)) {
         let res;
         try {
-            res = candidate.via === 'proxy' ? await proxyApiFetch(candidate.url, options, candidate.cfg) : await fetch(candidate.url, options);
+            res = await Promise.race([
+                candidate.via === 'proxy' ? proxyApiFetch(candidate.url, options, candidate.cfg) : fetch(candidate.url, options),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("upstream timeout")), 8000)),
+            ]);
         } catch (e) {
             markTransport(candidate, candidate.url, false);
             tried.push({ via: candidate.via, cfg: candidate.cfg ? candidate.cfg.base.slice(8, 40) : null, fatal: String(e.message || e).slice(0, 60) });
